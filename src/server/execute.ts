@@ -123,20 +123,42 @@ Address the comment, POST a reply if needed, then continue working.
 4. If truly nothing to do, report briefly what you checked.
 {{/noTask}}`;
 
-function buildPrompt(
+async function fetchCommentBody(
+  paperclipApiUrl: string,
+  taskId: string,
+  commentId: string,
+  authToken: string | undefined,
+): Promise<string> {
+  try {
+    const url = `${paperclipApiUrl}/issues/${taskId}/comments/${commentId}`;
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) return "";
+    const data = (await res.json()) as { body?: unknown };
+    return typeof data.body === "string" ? data.body : "";
+  } catch {
+    return "";
+  }
+}
+
+async function buildPrompt(
   ctx: AdapterExecutionContext,
   config: Record<string, unknown>,
-): string {
+): Promise<string> {
   const template = cfgString(config.promptTemplate) || DEFAULT_PROMPT_TEMPLATE;
 
-  const taskId = cfgString(ctx.config?.taskId);
-  const taskTitle = cfgString(ctx.config?.taskTitle) || "";
-  const taskBody = cfgString(ctx.config?.taskBody) || "";
-  const commentId = cfgString(ctx.config?.commentId) || "";
-  const wakeReason = cfgString(ctx.config?.wakeReason) || "";
+  const taskId = cfgString(ctx.context?.taskId);
+  const taskTitle = cfgString(ctx.context?.taskTitle) || "";
+  const taskBody = cfgString(ctx.context?.taskBody) || "";
+  const commentId =
+    cfgString(ctx.context?.commentId) ||
+    cfgString(ctx.context?.wakeCommentId) ||
+    "";
+  const wakeReason = cfgString(ctx.context?.wakeReason) || "";
   const agentName = ctx.agent?.name || "Hermes Agent";
-  const companyName = cfgString(ctx.config?.companyName) || "";
-  const projectName = cfgString(ctx.config?.projectName) || "";
+  const companyName = cfgString(ctx.context?.companyName) || "";
+  const projectName = cfgString(ctx.context?.projectName) || "";
 
   // Build API URL — ensure it has the /api path
   let paperclipApiUrl =
@@ -146,6 +168,15 @@ function buildPrompt(
   // Ensure /api suffix
   if (!paperclipApiUrl.endsWith("/api")) {
     paperclipApiUrl = paperclipApiUrl.replace(/\/+$/, "") + "/api";
+  }
+
+  // Server-side fetch of the new comment body so templates can render it inline
+  // via {{commentBody}}, instead of forcing the model to do a secondary tool
+  // call (which gpt-5.5 reliably skips). Empty string on any failure.
+  const authToken = (ctx as { authToken?: string }).authToken;
+  let commentBody = "";
+  if (commentId && taskId) {
+    commentBody = await fetchCommentBody(paperclipApiUrl, taskId, commentId, authToken);
   }
 
   const vars: Record<string, unknown> = {
@@ -158,6 +189,7 @@ function buildPrompt(
     taskTitle,
     taskBody,
     commentId,
+    commentBody,
     wakeReason,
     projectName,
     paperclipApiUrl,
@@ -355,7 +387,7 @@ export async function execute(
   });
 
   // ── Build prompt ───────────────────────────────────────────────────────
-  const prompt = buildPrompt(ctx, config);
+  const prompt = await buildPrompt(ctx, config);
 
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
@@ -417,7 +449,7 @@ export async function execute(
   if (ctx.runId) env.PAPERCLIP_RUN_ID = ctx.runId;
   if ((ctx as any).authToken && !env.PAPERCLIP_API_KEY)
     env.PAPERCLIP_API_KEY = (ctx as any).authToken;
-  const taskId = cfgString(ctx.config?.taskId);
+  const taskId = cfgString(ctx.context?.taskId);
   if (taskId) env.PAPERCLIP_TASK_ID = taskId;
 
   const userEnv = config.env as Record<string, string> | undefined;
